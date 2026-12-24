@@ -11,6 +11,9 @@ Compare MindIE, vLLM-Ascend, and SGLang Ascend for the same model and workload
 on Ascend NPU. Config-driven: keep launch-only capacity in `base_server_flags`,
 put search knobs in `search_space`, generate a bounded candidate list with the
 baseline first, and pick the best SLA-passing candidate after a real run.
+MindIE 3.x is configured through `conf/config.json` (`config_file` plus
+`ModelDeployConfig` / `ScheduleConfig` overrides); vLLM-Ascend and SGLang
+Ascend use CLI flags. SGLang Ascend baselines set `--attention-backend ascend`.
 
 Prefer shipped configs in `configs/cookbook-npu/`. Validate before allocating NPUs:
 
@@ -67,24 +70,50 @@ The validator checks:
 - `search.candidate_generation` / `tier` / `max_candidates_per_framework`
 - every sequence limit covers `max(input_len + output_len)`
 - MindIE `model_name` / SGLang `model_path` match `model.name`
+- MindIE `config_file`, `model_weight_path`, `world_size`, `npu_device_ids`,
+  `max_seq_len`, `max_input_token_len`, `max_iter_times`, `max_prefill_tokens`
+  and valid `ScheduleConfig` batch sizes
+- SGLang `attention_backend` is set when `device: npu`
+- `model.precision` is explicit and matches `dtype` for vLLM/SGLang
+- benchmark backend/endpoint pairs agree (`openai-chat` with
+  `/v1/chat/completions`, `openai` with `/v1/completions`) and tokenizer matches
 - single-card TP/parallel sizes stay within `npu_count`
-- only known framework flags; optional `--help-dir` flag-name drift check
+- fairness-sensitive keys and memory fractions are rejected in `search_space`
+- only known framework flags/config keys; optional `--help-dir` flag-name drift check
 - disabled framework sections carry `support_status: user_excluded`
 - SLA keys (deprecated or unknown keys rejected) and `benchmark.output_dir`
+
+## Verification Levels
+
+Offline validation is not engine verification. Report the highest level reached
+for each framework and never claim a higher level than was observed:
+
+| Level | Evidence | What It Proves |
+| --- | --- | --- |
+| L0 | validator + unit tests | schema and rendered commands only |
+| L1 | captured `--help` snapshot | flag names exist in the target image |
+| L2 | smoke run on the target host | server boots, `/v1/models` responds, one chat request succeeds |
+| L3 | benchmark run | workload metrics and SLA results |
+
+A stack counts as engine-verified only after L2 has passed on a named host.
+`--help-dir` snapshots must look like captured CLI help (a `usage:` header);
+bare hand-written flag lists are rejected.
 
 ## CLI Reference
 
 | Mode | Purpose |
 | --- | --- |
 | default | Validate configs; exit 1 with one line per error |
-| `--print-commands` | Print one baseline command per enabled framework |
-| `--print-candidates` | Print the bounded candidate sweep (baseline first) |
+| `--print-commands` | Print one baseline per enabled framework (MindIE also prints `config_file` and `config_overrides`) |
+| `--print-candidates` | Print the bounded candidate sweep (baseline first; MindIE prints config overrides) |
 | `--help-dir DIR` | Check flag names against captured `--help` files |
 
 `--help-dir` expects files whose names identify the stack, for example
 `mindie_help.txt`, `vllm_serve_help.txt`, `sglang_launch_help.txt`. A missing
 directory, a missing snapshot for an enabled framework, or a flag absent from
-the snapshot fails validation.
+the snapshot fails validation. For MindIE, the snapshot check verifies the
+server help exists; MindIE config keys are validated against the
+`config.json` contract rather than CLI flags.
 
 ## Fairness Rules
 
@@ -92,6 +121,15 @@ Same NPU model and count, weights, tokenizer, precision policy, prompt
 distribution, output length, and sampling. Record CANN, driver, image, framework
 version, visible NPU ids, launch command, and benchmark command. Keep failed
 candidates. Report SLA-passing throughput, not the fastest failing candidate.
+
+Use one benchmark client for every stack: `vllm bench serve --backend openai-chat`
+against `/v1/chat/completions`. Capture its flags with
+`vllm bench serve --help=all`; pass the server root as `--base-url` plus
+`--endpoint /v1/chat/completions` (the default endpoint is `/v1/completions`),
+and `--temperature 0` for greedy decoding. Do not mix `vllm bench serve`,
+`sglang` traffic tools, and vendor clients in the final ranking. Use explicit
+`bfloat16` (or `float16`) precision: vLLM/SGLang set `--dtype`, and MindIE must
+use the same `torch_dtype` in the model config.
 
 If the caller supplies a framework subset, omitted stacks are recorded as
 **user-excluded**, not unsupported. Operators disable a stack (for example
@@ -108,15 +146,19 @@ frameworks only (`mindie`, `vllm_ascend`, `sglang_ascend`):
 
 ```bash
 mkdir -p help-snapshots
-mindie_llm_server --help > help-snapshots/mindie_help.txt 2>&1 || true
-vllm serve --help > help-snapshots/vllm_serve_help.txt 2>&1 || true
-python -m sglang.launch_server --help > help-snapshots/sglang_launch_help.txt 2>&1 || true
-npu-smi info > help-snapshots/npu-smi.txt
+timeout 120 mindie_llm_server --help > help-snapshots/mindie_help.txt 2>&1 || true
+timeout 120 vllm serve --help=all > help-snapshots/vllm_serve_help.txt 2>&1 || true
+timeout 120 python -m sglang.launch_server --help > help-snapshots/sglang_launch_help.txt 2>&1 || true
+timeout 30 npu-smi info > help-snapshots/npu-smi.txt 2>&1 || true
 ```
+
+`vllm serve --help` only lists config groups; `--help=all` is required to capture
+the actual flags.
 
 Use `references/framework-reference.md` as a starting point, then trust local
 `--help` and re-run the validator with `--help-dir help-snapshots`. Confirm free
-NPUs with `npu-smi` before a performance comparison.
+NPUs with `npu-smi` before a performance comparison. For the benchmark client,
+capture `vllm bench serve --help=all` as well.
 
 ### 2. Normalize The Workload
 
@@ -130,12 +172,16 @@ Every candidate sequence limit must cover `max(input_len + output_len)`.
 Default Tier 2, `baseline_first_bounded_product`, max 8 candidates per
 framework. Single-card baselines use TP/parallel size 1. Run
 `--print-candidates` to capture the exact launch commands for the runbook.
+For MindIE, apply the printed `config_overrides` to `config_file` and start
+`mindie_llm_server`; do not pass those keys as CLI flags.
 
 ### 4. Run and Record
 
 Operator launches each candidate, warms up, benchmarks, and writes one JSONL
 row per candidate/scenario using `references/result-schema.md` field names
-(`npu_model`, `npu_count`, `cann_version`). Keep failed rows.
+(`npu_model`, `npu_count`, `cann_version`). Benchmark every stack with the same
+`vllm bench serve --backend openai-chat` client, `--base-url` server root,
+`--endpoint /v1/chat/completions`, and `--temperature 0`. Keep failed rows.
 
 ### 5. Select Winner
 

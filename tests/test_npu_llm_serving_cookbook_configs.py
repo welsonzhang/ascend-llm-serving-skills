@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -36,7 +37,7 @@ def minimal_config(**overrides):
         "model": {
             "name": "Qwen/Qwen2.5-7B-Instruct",
             "tokenizer": "Qwen/Qwen2.5-7B-Instruct",
-            "precision": "auto",
+            "precision": "bfloat16",
             "quantization": "model default",
         },
         "hardware": {
@@ -52,8 +53,8 @@ def minimal_config(**overrides):
             "output_len": [1000, 1000],
         },
         "benchmark": {
-            "endpoint": "/v1/completions",
-            "backend": "openai-compatible",
+            "endpoint": "/v1/chat/completions",
+            "backend": "openai-chat",
             "tokenizer": "Qwen/Qwen2.5-7B-Instruct",
             "sla": {
                 "max_p50_ttft_ms": 1500,
@@ -72,11 +73,20 @@ def minimal_config(**overrides):
             "mindie": {
                 "enabled": True,
                 "server_command": "mindie_llm_server",
+                "config_file": "/usr/local/Ascend/mindie/latest/mindie-service/conf/config.json",
                 "base_server_flags": {
                     "model_name": "Qwen/Qwen2.5-7B-Instruct",
-                    "npu_device_ids": "0",
+                    "model_weight_path": "Qwen/Qwen2.5-7B-Instruct",
+                    "world_size": 1,
+                    "npu_device_ids": [[0]],
                     "max_seq_len": 12288,
-                    "max_iter_times": 512,
+                    "max_input_token_len": 8192,
+                    "truncation": False,
+                    "max_iter_times": 1024,
+                    "max_prefill_tokens": 8192,
+                    "max_prefill_batch_size": 8,
+                    "max_batch_size": 8,
+                    "trust_remote_code": False,
                 },
                 "search_space": {
                     "max_batch_size": [8, 16],
@@ -88,7 +98,7 @@ def minimal_config(**overrides):
                 "base_server_flags": {
                     "tensor_parallel_size": 1,
                     "max_model_len": 12288,
-                    "dtype": "auto",
+                    "dtype": "bfloat16",
                     "max_num_seqs": 64,
                 },
                 "search_space": {
@@ -102,9 +112,11 @@ def minimal_config(**overrides):
                 "base_server_flags": {
                     "model_path": "Qwen/Qwen2.5-7B-Instruct",
                     "device": "npu",
+                    "attention_backend": "ascend",
                     "tp_size": 1,
                     "context_length": 12288,
                     "mem_fraction_static": 0.8,
+                    "dtype": "bfloat16",
                 },
                 "search_space": {
                     "max_running_requests": [32, 64],
@@ -177,8 +189,128 @@ class NpuValidatorUnitTest(unittest.TestCase):
         mindie = self.mod.render_command(
             "mindie", cfg, cfg["frameworks"]["mindie"]["base_server_flags"]
         )
-        self.assertIn("mindie_llm_server", mindie)
-        self.assertIn("--model-name Qwen/Qwen2.5-7B-Instruct", mindie)
+        self.assertEqual(mindie, "mindie_llm_server")
+        overrides = self.mod.render_config_overrides(
+            "mindie", cfg["frameworks"]["mindie"]["base_server_flags"]
+        )
+        model_cfg = overrides["ModelDeployConfig"]["ModelConfig"][0]
+        self.assertEqual(model_cfg["modelName"], "Qwen/Qwen2.5-7B-Instruct")
+        self.assertEqual(overrides["ModelDeployConfig"]["maxSeqLen"], 12288)
+        self.assertEqual(overrides["ScheduleConfig"]["maxBatchSize"], 8)
+
+    def test_mindie_requires_config_file(self) -> None:
+        cfg = minimal_config()
+        del cfg["frameworks"]["mindie"]["config_file"]
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("config_file" in e for e in errors))
+
+    def test_reject_mindie_short_max_input_token_len(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["mindie"]["base_server_flags"]["max_input_token_len"] = 1000
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("max_input_token_len" in e for e in errors))
+
+    def test_reject_mindie_max_iter_times_too_small(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["mindie"]["base_server_flags"]["max_iter_times"] = 100
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("max_iter_times" in e for e in errors))
+
+    def test_reject_mindie_world_size_above_npu_count(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["mindie"]["base_server_flags"]["world_size"] = 2
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("world_size" in e for e in errors))
+
+    def test_reject_mindie_invalid_npu_device_ids(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["mindie"]["base_server_flags"]["npu_device_ids"] = [[3]]
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("npu_device_ids" in e for e in errors))
+
+    def test_reject_precision_dtype_mismatch(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["vllm_ascend"]["base_server_flags"]["dtype"] = "float16"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("dtype" in e for e in errors))
+
+    def test_reject_unknown_precision(self) -> None:
+        cfg = minimal_config()
+        cfg["model"]["precision"] = "int4"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("precision" in e for e in errors))
+
+    def test_reject_sglang_missing_attention_backend(self) -> None:
+        cfg = minimal_config()
+        del cfg["frameworks"]["sglang_ascend"]["base_server_flags"]["attention_backend"]
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("attention_backend" in e for e in errors))
+
+    def test_reject_benchmark_endpoint_backend_mismatch(self) -> None:
+        cfg = minimal_config()
+        cfg["benchmark"]["endpoint"] = "/v1/completions"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("endpoint" in e and "openai-chat" in e for e in errors))
+
+    def test_reject_unknown_benchmark_backend(self) -> None:
+        cfg = minimal_config()
+        cfg["benchmark"]["backend"] = "openai-compatible"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("benchmark.backend" in e for e in errors))
+
+    def test_reject_benchmark_tokenizer_mismatch(self) -> None:
+        cfg = minimal_config()
+        cfg["benchmark"]["tokenizer"] = "other/tokenizer"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("benchmark.tokenizer" in e for e in errors))
+
+    def test_reject_fairness_sensitive_search_keys(self) -> None:
+        keys = (
+            "model_name",
+            "model_path",
+            "device",
+            "host",
+            "port",
+            "dtype",
+            "kv_cache_dtype",
+            "quantization",
+        )
+        for key in keys:
+            with self.subTest(key=key):
+                cfg = minimal_config()
+                cfg["frameworks"]["vllm_ascend"]["search_space"][key] = ["x"]
+                path = self.write_tmp(cfg)
+                errors = self.mod.validate_config(path)
+                self.assertTrue(
+                    any(key in e and "search" in e for e in errors),
+                    errors,
+                )
+
+    def test_reject_memory_fraction_in_search_space(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["vllm_ascend"]["search_space"][
+            "gpu_memory_utilization"
+        ] = [0.8, 0.9]
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(
+            any(
+                "gpu_memory_utilization" in e and "base_server_flags" in e
+                for e in errors
+            ),
+            errors,
+        )
 
     def test_reject_unknown_flag(self) -> None:
         cfg = minimal_config()
@@ -364,7 +496,10 @@ class NpuValidatorUnitTest(unittest.TestCase):
                     f"--{key.replace('_', '-')}"
                     for key in self.mod.STATIC_SERVER_FLAGS[framework]
                 )
-                (help_dir / filename).write_text(flags, encoding="utf-8")
+                (help_dir / filename).write_text(
+                    f"usage: {framework} [options]\n{flags}\n",
+                    encoding="utf-8",
+                )
             path = self.write_tmp(minimal_config())
             help_flags = self.mod.load_help_flags(help_dir)
             self.assertEqual(self.mod.validate_config(path, help_flags), [])
@@ -379,6 +514,50 @@ class NpuValidatorUnitTest(unittest.TestCase):
             drifted = self.mod.load_help_flags(help_dir)
             errors = self.mod.validate_config(path, drifted)
             self.assertTrue(any("max_num_seqs" in e for e in errors))
+
+    def test_help_snapshot_requires_usage_header(self) -> None:
+        cfg = minimal_config()
+        path = self.write_tmp(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            help_dir = Path(tmp)
+            for framework, filename in {
+                "mindie": "mindie_help.txt",
+                "vllm_ascend": "vllm_serve_help.txt",
+                "sglang_ascend": "sglang_launch_help.txt",
+            }.items():
+                flags = "\n".join(
+                    f"--{key.replace('_', '-')}"
+                    for key in self.mod.STATIC_SERVER_FLAGS[framework]
+                )
+                (help_dir / filename).write_text(flags, encoding="utf-8")
+            self.assertEqual(self.mod.load_help_flags(help_dir), {})
+            errors = self.mod.validate_config(
+                path, self.mod.load_help_flags(help_dir)
+            )
+            self.assertTrue(any("--help snapshot" in e for e in errors))
+
+    def test_help_snapshot_accepts_usage_header_and_all_flags(self) -> None:
+        cfg = minimal_config()
+        path = self.write_tmp(cfg)
+        with tempfile.TemporaryDirectory() as tmp:
+            help_dir = Path(tmp)
+            for framework, filename in {
+                "mindie": "mindie_help.txt",
+                "vllm_ascend": "vllm_serve_help.txt",
+                "sglang_ascend": "sglang_launch_help.txt",
+            }.items():
+                flags = "\n".join(
+                    f"--{key.replace('_', '-')}"
+                    for key in self.mod.STATIC_SERVER_FLAGS[framework]
+                )
+                (help_dir / filename).write_text(
+                    f"usage: {framework} [options]\n{flags}\n",
+                    encoding="utf-8",
+                )
+            self.assertEqual(
+                self.mod.validate_config(path, self.mod.load_help_flags(help_dir)),
+                [],
+            )
 
 
 class NpuCookbookConfigsTest(unittest.TestCase):
@@ -423,7 +602,44 @@ class NpuCookbookConfigsTest(unittest.TestCase):
                         name, config, section["base_server_flags"]
                     )
                     self.assertTrue(cmd)
-                    self.assertIn(config["model"]["name"], cmd)
+                    if name == "mindie":
+                        overrides = self.mod.render_config_overrides(
+                            name, section["base_server_flags"]
+                        )
+                        self.assertIn(
+                            config["model"]["name"], json.dumps(overrides)
+                        )
+                    else:
+                        self.assertIn(config["model"]["name"], cmd)
+
+    def test_cookbook_fairness_contract(self) -> None:
+        for path in self.config_paths():
+            with self.subTest(path=path.name):
+                config = self.load_config(path)
+                self.assertEqual(config["model"]["precision"], "bfloat16")
+                self.assertEqual(
+                    config["benchmark"]["backend"], "openai-chat"
+                )
+                self.assertEqual(
+                    config["benchmark"]["endpoint"], "/v1/chat/completions"
+                )
+                mindie = config["frameworks"]["mindie"]
+                self.assertTrue(mindie["config_file"].endswith("config.json"))
+                self.assertEqual(
+                    mindie["base_server_flags"]["model_weight_path"],
+                    config["model"]["name"],
+                )
+                sglang = config["frameworks"]["sglang_ascend"]
+                self.assertEqual(
+                    sglang["base_server_flags"]["attention_backend"], "ascend"
+                )
+                for framework in ("vllm_ascend", "sglang_ascend"):
+                    self.assertEqual(
+                        config["frameworks"][framework]["base_server_flags"][
+                            "dtype"
+                        ],
+                        "bfloat16",
+                    )
 
     def test_cli_print_candidates_smoke(self) -> None:
         import subprocess
@@ -444,6 +660,7 @@ class NpuCookbookConfigsTest(unittest.TestCase):
         self.assertIn("vllm_ascend", proc.stdout)
         self.assertIn("mindie", proc.stdout)
         self.assertIn("sglang_ascend", proc.stdout)
+        self.assertIn("# config_overrides:", proc.stdout)
 
 
 class NpuValidatorCliTest(unittest.TestCase):
@@ -465,7 +682,16 @@ class NpuValidatorCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         for framework in ("mindie", "vllm_ascend", "sglang_ascend"):
             self.assertIn(framework, proc.stdout)
-        self.assertEqual(proc.stdout.count("# "), 3)
+        headers = [
+            line
+            for line in proc.stdout.splitlines()
+            if line.startswith("# ")
+            and len(line.split()) >= 3
+            and line.split()[2]
+            in ("mindie", "vllm_ascend", "sglang_ascend")
+        ]
+        self.assertEqual(len(headers), 3)
+        self.assertIn("# config_overrides:", proc.stdout)
 
     def test_help_dir_missing_directory_fails(self) -> None:
         proc = self.run_cli(
@@ -489,7 +715,10 @@ class NpuValidatorCliTest(unittest.TestCase):
                     f"--{key.replace('_', '-')}"
                     for key in self.mod.STATIC_SERVER_FLAGS[framework]
                 )
-                (help_dir / filename).write_text(flags, encoding="utf-8")
+                (help_dir / filename).write_text(
+                    f"usage: {framework} [options]\n{flags}\n",
+                    encoding="utf-8",
+                )
             config = str(CONFIG_ROOT / "qwen2.5-7b-instruct.yaml")
             ok = self.run_cli("--help-dir", str(help_dir), config)
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
@@ -529,6 +758,36 @@ class NpuSkillDocTest(unittest.TestCase):
         self.assertIn("--help-dir", text)
         for name in re.findall(r"`((?:references|configs|scripts)/[A-Za-z0-9_./-]+)`", text):
             self.assertTrue((SKILL_ROOT / name).exists(), name)
+
+    def test_preflight_docs_use_vllm_help_all(self) -> None:
+        for rel in (
+            "SKILL.md",
+            "../../README.md",
+            "configs/cookbook-npu/README.md",
+            "references/framework-reference.md",
+        ):
+            path = SKILL_ROOT / rel
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("vllm serve --help=all", text, path)
+            self.assertNotIn("vllm serve --help >", text, path)
+
+    def test_skill_md_documents_verification_levels(self) -> None:
+        text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for marker in ("L0", "L1", "L2", "L3", "Verification Levels"):
+            self.assertIn(marker, text)
+
+    def test_skill_docs_document_unified_benchmark_client(self) -> None:
+        for rel in ("SKILL.md", "references/framework-reference.md"):
+            text = (SKILL_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("openai-chat", text, rel)
+            self.assertIn("/v1/chat/completions", text, rel)
+
+    def test_benchmark_docs_use_root_base_url_and_endpoint_flag(self) -> None:
+        for rel in ("SKILL.md", "references/framework-reference.md"):
+            text = (SKILL_ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("vllm bench serve --help=all", text, rel)
+            self.assertIn("--endpoint /v1/chat/completions", text, rel)
+            self.assertNotIn("--base-url http://127.0.0.1:8000/v1", text, rel)
 
 
 if __name__ == "__main__":

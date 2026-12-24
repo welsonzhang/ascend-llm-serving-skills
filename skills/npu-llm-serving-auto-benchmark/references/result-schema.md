@@ -55,6 +55,7 @@ measured values.
   "model": "Qwen/Qwen2.5-7B-Instruct",
   "status": "ok",
   "measurement_kind": "timing",
+  "verification_level": "L2",
   "failure_reason": "",
   "hardware": {
     "npu_model": "ascend910b",
@@ -141,6 +142,7 @@ measured values.
     "benchmark": ["dataset_name", "num_prompts", "max_concurrency"]
   },
   "artifacts": {
+    "server_config": null,
     "server_log": "/bench/vllm/server.log",
     "raw_result": "/bench/vllm/results.jsonl",
     "server_help": "/bench/vllm/help_serve.txt",
@@ -168,6 +170,15 @@ stay aligned with the upstream skill so a future importer can share logic.
 - `oom`: model or candidate exhausted NPU/host memory
 - `timeout`: server or benchmark timed out
 - `skipped`: intentionally not run, with a reason in `failure_reason`
+
+## Verification Level
+
+Result rows may include `verification_level` using the skill's evidence ladder:
+`L0` (offline validator), `L1` (captured `--help`), `L2` (smoke: server boots,
+`/v1/models` responds, one chat request succeeds), or `L3` (full benchmark).
+Only report a stack as engine-verified after L2. For MindIE, record the
+`config.json` path in `artifacts.server_config`; `server_command` is
+`mindie_llm_server` with the overrides already applied.
 
 ## Measurement provenance
 

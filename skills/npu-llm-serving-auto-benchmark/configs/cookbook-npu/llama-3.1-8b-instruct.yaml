@@ -6,7 +6,7 @@ source:
 model:
   name: meta-llama/Llama-3.1-8B-Instruct
   tokenizer: meta-llama/Llama-3.1-8B-Instruct
-  precision: auto
+  precision: bfloat16
   quantization: model default
 hardware:
   npu_model: ascend910b
@@ -25,8 +25,8 @@ dataset:
   - 1000
   - 1000
 benchmark:
-  endpoint: /v1/completions
-  backend: openai-compatible
+  endpoint: /v1/chat/completions
+  backend: openai-chat
   tokenizer: meta-llama/Llama-3.1-8B-Instruct
   max_concurrency:
   - null
@@ -52,12 +52,20 @@ frameworks:
   mindie:
     enabled: true
     server_command: mindie_llm_server
+    config_file: /usr/local/Ascend/mindie/latest/mindie-service/conf/config.json
     base_server_flags:
       model_name: meta-llama/Llama-3.1-8B-Instruct
-      npu_device_ids: "0"
+      model_weight_path: meta-llama/Llama-3.1-8B-Instruct
+      world_size: 1
+      npu_device_ids: [[0]]
       max_seq_len: 12288
+      max_input_token_len: 8192
+      truncation: false
       max_iter_times: 1024
+      max_prefill_tokens: 8192
+      max_prefill_batch_size: 8
       max_batch_size: 8
+      trust_remote_code: false
     search_space:
       max_batch_size:
       - 8
@@ -69,7 +77,7 @@ frameworks:
     base_server_flags:
       tensor_parallel_size: 1
       max_model_len: 12288
-      dtype: auto
+      dtype: bfloat16
       max_num_seqs: 64
       max_num_batched_tokens: 4096
       enable_prefix_caching: true
@@ -87,9 +95,11 @@ frameworks:
     base_server_flags:
       model_path: meta-llama/Llama-3.1-8B-Instruct
       device: npu
+      attention_backend: ascend
       tp_size: 1
       context_length: 12288
       mem_fraction_static: 0.8
+      dtype: bfloat16
       max_running_requests: 32
     search_space:
       max_running_requests:
