@@ -73,7 +73,7 @@ export ASCEND_RT_VISIBLE_DEVICES=0
 python -m sglang.launch_server \
   --model-path Qwen/Qwen2.5-7B-Instruct \
   --device npu \
-  --tp 1 \
+  --tp-size 1 \
   --host 0.0.0.0 --port 30000 \
   --context-length 8192
 ```
@@ -89,7 +89,7 @@ python -m sglang.benchmark.server_traffic \
 
 | Concern | MindIE | vLLM-Ascend | SGLang Ascend |
 | --- | --- | --- | --- |
-| Tensor parallel (single card) | tp / parallel size per MindIE docs | `--tensor-parallel-size 1` | `--tp 1` |
+| Tensor parallel (single card) | tp / parallel size per MindIE docs | `--tensor-parallel-size 1` | `--tp-size 1` (`tp_size` in cookbooks) |
 | Sequence limit | `max_seq_len` | `max_model_len` | `context_length` |
 | NPU backend | (stack default) | Ascend plugin / device flags per image | `--device npu` |
 | Memory fraction | stack-specific | `--gpu-memory-utilization` or Ascend equivalent on image | `--mem-fraction-static` or NPU util flags per image |

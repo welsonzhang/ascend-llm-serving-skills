@@ -28,9 +28,10 @@ result rows, a future comparator may still check tail limits such as
 `max_p99_ttft_ms`, `max_p99_tpot_ms` and `max_p99_e2e_ms` against recorded p99
 metrics.
 
-The config-level SLA block lives under `benchmark.sla` (cookbook configs) or at
-the top level (example plan). Either location is acceptable, but the key names
-must match this table.
+The config-level SLA block lives under `benchmark.sla` in Ascend plan and
+cookbook configs, including `example-plan.yaml` in this repo. Top-level `sla`
+is not part of the Ascend example-plan layout; keep SLA nested under `benchmark`
+and use the key names in this table.
 
 ## Framework values
 
