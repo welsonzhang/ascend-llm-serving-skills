@@ -1,0 +1,27 @@
+schema_version: 1
+model:
+  name: Qwen/Qwen2.5-7B-Instruct
+hardware:
+  npu_model: ascend910b
+  npu_count: 1
+  multi_node: false
+dataset:
+  kind: random
+  num_prompts: 20
+  scenario_names: [chat]
+  input_len: [1000]
+  output_len: [1000]
+benchmark:
+  endpoint: /v1/completions
+  backend: openai-compatible
+  sla:
+    max_p50_ttft_ms: 1500
+    max_p50_tpot_ms: 40
+    min_success_rate: 0.99
+search:
+  tier: 1
+  max_candidates_per_framework: 3
+frameworks:
+  vllm_ascend:
+    enabled: true
+    server_command: vllm serve
