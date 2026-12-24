@@ -1,0 +1,101 @@
+schema_version: 1
+source:
+  kind: npu_llm_serving_cookbook
+  source_recipe_file: llama-3.1-8b-instruct.yaml
+  translation: Ascend single-card baselines for MindIE, vLLM-Ascend, and SGLang NPU.
+model:
+  name: meta-llama/Llama-3.1-8B-Instruct
+  tokenizer: meta-llama/Llama-3.1-8B-Instruct
+  precision: auto
+  quantization: model default
+hardware:
+  npu_model: ascend910b
+  npu_count: 1
+  multi_node: false
+dataset:
+  kind: random
+  num_prompts: 80
+  scenario_names:
+  - chat
+  - summarization
+  input_len:
+  - 1000
+  - 8000
+  output_len:
+  - 1000
+  - 1000
+benchmark:
+  endpoint: /v1/completions
+  backend: openai-compatible
+  tokenizer: meta-llama/Llama-3.1-8B-Instruct
+  max_concurrency:
+  - null
+  - 4
+  - 8
+  extra_request_body:
+    temperature: 0.0
+  qps:
+    lower: 0.25
+    upper: 4.0
+    tolerance: 0.1
+  sla:
+    max_p50_ttft_ms: 1500
+    max_p50_tpot_ms: 40
+    min_success_rate: 0.99
+  output_dir: ./auto_benchmark_results/cookbook-npu/llama-3.1-8b-instruct
+search:
+  tier: 2
+  max_candidates_per_framework: 8
+  candidate_generation: baseline_first_bounded_product
+  resume: true
+frameworks:
+  mindie:
+    enabled: true
+    server_command: mindie_llm_server
+    base_server_flags:
+      model_name: meta-llama/Llama-3.1-8B-Instruct
+      npu_device_ids: "0"
+      max_seq_len: 12288
+      max_iter_times: 1024
+      max_batch_size: 8
+    search_space:
+      max_batch_size:
+      - 8
+      - 16
+      - 32
+  vllm_ascend:
+    enabled: true
+    server_command: vllm serve
+    base_server_flags:
+      tensor_parallel_size: 1
+      max_model_len: 12288
+      dtype: auto
+      max_num_seqs: 64
+      max_num_batched_tokens: 4096
+      enable_prefix_caching: true
+    search_space:
+      max_num_seqs:
+      - 32
+      - 64
+      - 128
+      max_num_batched_tokens:
+      - 4096
+      - 8192
+  sglang_ascend:
+    enabled: true
+    server_command: python -m sglang.launch_server
+    base_server_flags:
+      model_path: meta-llama/Llama-3.1-8B-Instruct
+      device: npu
+      tp_size: 1
+      context_length: 12288
+      mem_fraction_static: 0.8
+      max_running_requests: 32
+    search_space:
+      max_running_requests:
+      - 16
+      - 32
+      - 64
+      chunked_prefill_size:
+      - 4096
+      - 8192

@@ -193,5 +193,70 @@ class NpuValidatorUnitTest(unittest.TestCase):
         self.assertTrue(any("npu_count" in e for e in errors))
 
 
+class NpuCookbookConfigsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_validator()
+
+    def config_paths(self) -> list[Path]:
+        return sorted(CONFIG_ROOT.glob("*.yaml"))
+
+    def load_config(self, path: Path) -> dict:
+        return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+    def test_expected_cookbook_files_exist(self) -> None:
+        names = {p.name for p in self.config_paths()}
+        self.assertEqual(
+            names,
+            {
+                "qwen2.5-7b-instruct.yaml",
+                "llama-3.1-8b-instruct.yaml",
+                "qwen2.5-14b-instruct.yaml",
+            },
+        )
+
+    def test_all_cookbook_configs_validate(self) -> None:
+        for path in self.config_paths():
+            with self.subTest(path=path.name):
+                self.assertEqual(self.mod.validate_config(path), [])
+
+    def test_every_config_has_three_enabled_frameworks(self) -> None:
+        for path in self.config_paths():
+            with self.subTest(path=path.name):
+                config = self.load_config(path)
+                self.assertEqual(
+                    set(config["frameworks"]),
+                    {"mindie", "vllm_ascend", "sglang_ascend"},
+                )
+                self.assertEqual(config["hardware"]["npu_count"], 1)
+                self.assertEqual(config["source"]["kind"], "npu_llm_serving_cookbook")
+                for name, section in config["frameworks"].items():
+                    self.assertTrue(section["enabled"], name)
+                    cmd = self.mod.render_command(
+                        name, config, section["base_server_flags"]
+                    )
+                    self.assertTrue(cmd)
+                    self.assertIn(config["model"]["name"], cmd)
+
+    def test_cli_print_candidates_smoke(self) -> None:
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(VALIDATOR),
+                "--print-candidates",
+                str(CONFIG_ROOT / "qwen2.5-7b-instruct.yaml"),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("vllm_ascend", proc.stdout)
+        self.assertIn("mindie", proc.stdout)
+        self.assertIn("sglang_ascend", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
