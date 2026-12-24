@@ -13,6 +13,7 @@ import itertools
 import math
 import re
 import shlex
+import sys
 from collections.abc import Callable
 from functools import partial
 from pathlib import Path
@@ -104,6 +105,20 @@ NEGATIVE_FLAGS = {
     ("vllm_ascend", "trust_remote_code"): "--no-trust-remote-code",
 }
 
+MODEL_ID_FLAG = {
+    "mindie": "model_name",
+    "sglang_ascend": "model_path",
+}
+
+PARALLEL_SIZE_FLAG = {
+    "vllm_ascend": "tensor_parallel_size",
+    "sglang_ascend": "tp_size",
+}
+
+ALLOWED_CANDIDATE_GENERATIONS = {"baseline_first_bounded_product"}
+
+HELP_EXTENSIONS = {".txt", ".log", ".out", ".md"}
+
 HELP_FILE_HINTS = {
     "mindie": ("mindie",),
     "vllm_ascend": ("vllm", "serve"),
@@ -142,6 +157,8 @@ def _enabled(config: dict[str, Any], framework: str) -> bool:
 
 
 def _max_required_sequence(dataset: dict[str, Any]) -> int:
+    if not isinstance(dataset, dict):
+        raise ValueError("dataset must be a mapping")
     input_len = dataset.get("input_len")
     output_len = dataset.get("output_len")
     if not isinstance(input_len, list) or not isinstance(output_len, list):
@@ -150,7 +167,19 @@ def _max_required_sequence(dataset: dict[str, Any]) -> int:
         raise ValueError("dataset.input_len and dataset.output_len must be aligned")
     if not input_len:
         raise ValueError("dataset.input_len and dataset.output_len must not be empty")
-    return max(int(i) + int(o) for i, o in zip(input_len, output_len, strict=True))
+    for label, values in (("input_len", input_len), ("output_len", output_len)):
+        for value in values:
+            if type(value) is not int or value < 1:
+                raise ValueError(f"dataset.{label} entries must be positive integers")
+    scenario_names = dataset.get("scenario_names")
+    if not isinstance(scenario_names, list) or len(scenario_names) != len(input_len):
+        raise ValueError(
+            "dataset.scenario_names must be a list aligned with input_len/output_len"
+        )
+    num_prompts = dataset.get("num_prompts")
+    if type(num_prompts) is not int or num_prompts < 1:
+        raise ValueError("dataset.num_prompts must be a positive integer")
+    return max(i + o for i, o in zip(input_len, output_len, strict=True))
 
 
 def _candidate_dicts(
@@ -218,7 +247,9 @@ def load_help_flags(help_dir: Path) -> dict[str, set[str]]:
     help_flags: dict[str, set[str]] = {}
     for framework, hints in HELP_FILE_HINTS.items():
         matches = []
-        for path in help_dir.rglob("*.txt"):
+        for path in help_dir.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in HELP_EXTENSIONS:
+                continue
             name = path.name.lower()
             if all(hint in name for hint in hints) or (
                 framework == "sglang_ascend" and "sglang" in name and "serve" in name
@@ -243,7 +274,7 @@ def _known_flag(
     static_keys = STATIC_SERVER_FLAGS[framework]
     if key not in static_keys:
         return False
-    if not help_flags or framework not in help_flags:
+    if help_flags is None or framework not in help_flags:
         return True
 
     for value in values:
@@ -275,6 +306,12 @@ def _validate_framework(
             ]
         return []
 
+    if help_flags is not None and framework not in help_flags:
+        errors.append(
+            f"{framework}: no captured --help snapshot found for enabled framework; "
+            "add a --help file to --help-dir or drop --help-dir"
+        )
+
     base_flags = server.get("base_server_flags")
     search_space = server.get("search_space")
     if not isinstance(base_flags, dict):
@@ -283,6 +320,20 @@ def _validate_framework(
     if not isinstance(search_space, dict):
         errors.append(f"{framework}: search_space must be a mapping")
         search_space = {}
+
+    model_block = config.get("model")
+    model_name = model_block.get("name") if isinstance(model_block, dict) else None
+    model_flag = MODEL_ID_FLAG.get(framework)
+    if model_flag is not None and isinstance(model_name, str):
+        if model_flag not in base_flags:
+            errors.append(
+                f"{framework}: base_server_flags.{model_flag} must be set to model.name ({model_name!r})"
+            )
+        elif base_flags[model_flag] != model_name:
+            errors.append(
+                f"{framework}: base_server_flags.{model_flag} ({base_flags[model_flag]!r}) must match model.name ({model_name!r})"
+            )
+
     server_command_is_valid = isinstance(server.get("server_command"), str)
     if not server_command_is_valid:
         errors.append(f"{framework}: server_command must be a string")
@@ -292,9 +343,7 @@ def _validate_framework(
         if not _known_flag(framework, key, help_flags, values):
             errors.append(f"{framework}: unknown or unsupported server flag {key!r}")
 
-    can_render = server_command_is_valid and isinstance(
-        config.get("model", {}).get("name"), str
-    )
+    can_render = server_command_is_valid and isinstance(model_name, str)
     if can_render:
         render = partial(render_command, framework, config)
         for candidate in _candidate_dicts(
@@ -320,6 +369,17 @@ def _validate_hardware(config: dict[str, Any]) -> list[str]:
     if type(npu_count) is not int or npu_count < 1:
         errors.append("hardware.npu_count must be a positive integer")
 
+    if "gpu_count" in hardware:
+        errors.append("hardware.gpu_count is GPU-only; use hardware.npu_count")
+
+    if "multi_node" in hardware:
+        if not isinstance(hardware["multi_node"], bool):
+            errors.append("hardware.multi_node must be a boolean")
+        elif hardware["multi_node"]:
+            errors.append(
+                "hardware.multi_node must be false; v1 supports single-node runs only"
+            )
+
     return errors
 
 
@@ -335,15 +395,18 @@ def validate_config(
 
     if config.get("schema_version") != 1:
         errors.append("schema_version must be 1")
-    if not isinstance(config.get("model", {}).get("name"), str):
+    model = config.get("model")
+    if not isinstance(model, dict) or not isinstance(model.get("name"), str):
         errors.append("model.name must be set")
-    if config.get("source", {}).get("kind") not in ALLOWED_SOURCE_KINDS:
+    source = config.get("source")
+    source_kind = source.get("kind") if isinstance(source, dict) else None
+    if source_kind not in ALLOWED_SOURCE_KINDS:
         errors.append(f"source.kind must be one of {sorted(ALLOWED_SOURCE_KINDS)}")
 
     errors.extend(_validate_hardware(config))
 
     try:
-        required_sequence = _max_required_sequence(config["dataset"])
+        required_sequence = _max_required_sequence(config.get("dataset"))
     except Exception as exc:  # noqa: BLE001
         errors.append(str(exc))
         required_sequence = 0
@@ -361,10 +424,32 @@ def validate_config(
         if max_candidates < 1:
             errors.append("search.max_candidates_per_framework must be positive")
             max_candidates = 1
+        generation = search.get("candidate_generation")
+        if (
+            generation is not None
+            and generation not in ALLOWED_CANDIDATE_GENERATIONS
+        ):
+            errors.append(
+                "search.candidate_generation must be one of "
+                f"{sorted(ALLOWED_CANDIDATE_GENERATIONS)}"
+            )
+        tier = search.get("tier")
+        if tier is not None and (type(tier) is not int or tier < 1):
+            errors.append("search.tier must be a positive integer")
 
     frameworks = config.get("frameworks")
     if not isinstance(frameworks, dict):
         return errors + ["frameworks must be a mapping"]
+
+    for name in sorted(set(frameworks) - set(FRAMEWORKS)):
+        errors.append(
+            f"unknown framework section {name!r}; supported frameworks are {sorted(FRAMEWORKS)}"
+        )
+
+    hardware = config.get("hardware")
+    npu_count = hardware.get("npu_count") if isinstance(hardware, dict) else None
+    if type(npu_count) is not int or npu_count < 1:
+        npu_count = None
 
     for framework in FRAMEWORKS:
         errors.extend(
@@ -405,6 +490,32 @@ def validate_config(
                     errors.append(
                         f"{framework}: search_space {key} candidate {value!r} is not an integer"
                     )
+
+        parallel_key = PARALLEL_SIZE_FLAG.get(framework)
+        if parallel_key is not None and npu_count is not None:
+            parallel_values: list[tuple[str, Any]] = []
+            if parallel_key in base_flags:
+                parallel_values.append(
+                    ("base_server_flags", base_flags[parallel_key])
+                )
+            if parallel_key in search_space:
+                parallel_values.extend(
+                    ("search_space", value)
+                    for value in _as_list(search_space[parallel_key])
+                )
+            for source, value in parallel_values:
+                if type(value) is not int or value < 1 or value > npu_count:
+                    errors.append(
+                        f"{framework}: {parallel_key} ({value!r}) in {source} must be an integer between 1 and npu_count ({npu_count})"
+                    )
+
+    benchmark = config.get("benchmark")
+    if not isinstance(benchmark, dict):
+        errors.append("benchmark must be a mapping")
+    else:
+        output_dir = benchmark.get("output_dir")
+        if not isinstance(output_dir, str) or not output_dir.strip():
+            errors.append("benchmark.output_dir must be a non-empty string")
 
     sla_block = (
         config.get("benchmark", {}).get("sla")
@@ -464,6 +575,13 @@ def main() -> None:
         help="Print every distinct candidate command in the bounded sweep",
     )
     args = parser.parse_args()
+
+    if args.help_dir is not None and not args.help_dir.is_dir():
+        print(
+            f"{args.help_dir}: --help-dir does not exist or is not a directory",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
 
     help_flags = load_help_flags(args.help_dir) if args.help_dir else None
     failed = False

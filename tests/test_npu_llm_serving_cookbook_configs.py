@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import importlib.util
+import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -233,6 +236,151 @@ class NpuValidatorUnitTest(unittest.TestCase):
         self.assertTrue(any("user_excluded" in e for e in errors))
 
 
+    def test_reject_malformed_model_block_without_crashing(self) -> None:
+        cfg = minimal_config()
+        cfg["model"] = "Qwen/Qwen2.5-7B-Instruct"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("model" in e for e in errors))
+
+    def test_reject_malformed_source_block_without_crashing(self) -> None:
+        cfg = minimal_config()
+        cfg["source"] = "npu_llm_serving_cookbook"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("source" in e for e in errors))
+
+    def test_reject_unknown_framework_section(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["tensorrt_llm"] = {
+            "enabled": True,
+            "server_command": "trtllm-serve",
+            "base_server_flags": {},
+            "search_space": {},
+        }
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(
+            any("tensorrt_llm" in e and "unknown framework" in e for e in errors)
+        )
+
+    def test_reject_mindie_model_flag_mismatch(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["mindie"]["base_server_flags"]["model_name"] = "other/model"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(
+            any("model_name" in e and "model.name" in e for e in errors)
+        )
+
+    def test_reject_sglang_missing_model_path(self) -> None:
+        cfg = minimal_config()
+        del cfg["frameworks"]["sglang_ascend"]["base_server_flags"]["model_path"]
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("model_path" in e for e in errors))
+
+    def test_reject_vllm_tp_above_single_card(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["vllm_ascend"]["base_server_flags"][
+            "tensor_parallel_size"
+        ] = 2
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("tensor_parallel_size" in e for e in errors))
+
+    def test_reject_sglang_tp_above_single_card(self) -> None:
+        cfg = minimal_config()
+        cfg["frameworks"]["sglang_ascend"]["search_space"]["tp_size"] = [1, 2]
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("tp_size" in e for e in errors))
+
+    def test_reject_multi_node_hardware(self) -> None:
+        cfg = minimal_config()
+        cfg["hardware"]["multi_node"] = True
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("multi_node" in e for e in errors))
+
+    def test_reject_scenario_names_length_mismatch(self) -> None:
+        cfg = minimal_config()
+        cfg["dataset"]["scenario_names"] = ["chat"]
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("scenario_names" in e for e in errors))
+
+    def test_reject_zero_num_prompts(self) -> None:
+        cfg = minimal_config()
+        cfg["dataset"]["num_prompts"] = 0
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("num_prompts" in e for e in errors))
+
+    def test_reject_unknown_candidate_generation(self) -> None:
+        cfg = minimal_config()
+        cfg["search"]["candidate_generation"] = "full_cartesian"
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("candidate_generation" in e for e in errors))
+
+    def test_reject_missing_benchmark_output_dir(self) -> None:
+        cfg = minimal_config()
+        del cfg["benchmark"]["output_dir"]
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("output_dir" in e for e in errors))
+
+    def test_baseline_is_first_candidate_and_limit_is_bounded(self) -> None:
+        cfg = minimal_config()
+        server = cfg["frameworks"]["vllm_ascend"]
+        render = lambda flags: self.mod.render_command("vllm_ascend", cfg, flags)
+        candidates = self.mod._candidate_dicts(
+            server["base_server_flags"],
+            server["search_space"],
+            4,
+            command_for=render,
+        )
+        self.assertEqual(len(candidates), 4)
+        self.assertEqual(candidates[0], server["base_server_flags"])
+        commands = [render(candidate) for candidate in candidates]
+        self.assertEqual(len(set(commands)), 4)
+
+    def test_help_flags_require_snapshot_for_enabled_framework(self) -> None:
+        path = self.write_tmp(minimal_config())
+        errors = self.mod.validate_config(path, help_flags={})
+        self.assertTrue(any("help" in e for e in errors))
+
+    def test_help_flags_accept_known_flags_and_reject_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            help_dir = Path(tmp)
+            names = {
+                "mindie": "mindie_help.txt",
+                "vllm_ascend": "vllm_serve_help.txt",
+                "sglang_ascend": "sglang_launch_help.txt",
+            }
+            for framework, filename in names.items():
+                flags = "\n".join(
+                    f"--{key.replace('_', '-')}"
+                    for key in self.mod.STATIC_SERVER_FLAGS[framework]
+                )
+                (help_dir / filename).write_text(flags, encoding="utf-8")
+            path = self.write_tmp(minimal_config())
+            help_flags = self.mod.load_help_flags(help_dir)
+            self.assertEqual(self.mod.validate_config(path, help_flags), [])
+
+            vllm_help = help_dir / names["vllm_ascend"]
+            vllm_help.write_text(
+                vllm_help.read_text(encoding="utf-8").replace(
+                    "--max-num-seqs", "--max-num-seqs-v2"
+                ),
+                encoding="utf-8",
+            )
+            drifted = self.mod.load_help_flags(help_dir)
+            errors = self.mod.validate_config(path, drifted)
+            self.assertTrue(any("max_num_seqs" in e for e in errors))
+
+
 class NpuCookbookConfigsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.mod = load_validator()
@@ -298,6 +446,66 @@ class NpuCookbookConfigsTest(unittest.TestCase):
         self.assertIn("sglang_ascend", proc.stdout)
 
 
+class NpuValidatorCliTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.mod = load_validator()
+
+    def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(VALIDATOR), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_print_commands_smoke(self) -> None:
+        proc = self.run_cli(
+            "--print-commands", str(CONFIG_ROOT / "qwen2.5-7b-instruct.yaml")
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        for framework in ("mindie", "vllm_ascend", "sglang_ascend"):
+            self.assertIn(framework, proc.stdout)
+        self.assertEqual(proc.stdout.count("# "), 3)
+
+    def test_help_dir_missing_directory_fails(self) -> None:
+        proc = self.run_cli(
+            "--help-dir",
+            "/tmp/definitely-missing-help-dir-xyz",
+            str(CONFIG_ROOT / "qwen2.5-7b-instruct.yaml"),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("help-dir", proc.stdout + proc.stderr)
+
+    def test_help_dir_roundtrip_cookbook_pass_then_drift_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            help_dir = Path(tmp)
+            names = {
+                "mindie": "mindie_help.txt",
+                "vllm_ascend": "vllm_serve_help.txt",
+                "sglang_ascend": "sglang_launch_help.txt",
+            }
+            for framework, filename in names.items():
+                flags = "\n".join(
+                    f"--{key.replace('_', '-')}"
+                    for key in self.mod.STATIC_SERVER_FLAGS[framework]
+                )
+                (help_dir / filename).write_text(flags, encoding="utf-8")
+            config = str(CONFIG_ROOT / "qwen2.5-7b-instruct.yaml")
+            ok = self.run_cli("--help-dir", str(help_dir), config)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+            vllm_help = help_dir / names["vllm_ascend"]
+            vllm_help.write_text(
+                vllm_help.read_text(encoding="utf-8").replace(
+                    "--max-num-seqs", "--max-num-seqs-v2"
+                ),
+                encoding="utf-8",
+            )
+            drift = self.run_cli("--help-dir", str(help_dir), config)
+            self.assertNotEqual(drift.returncode, 0)
+            self.assertIn("max_num_seqs", drift.stdout + drift.stderr)
+
+
 class NpuSkillDocTest(unittest.TestCase):
     def test_skill_md_covers_three_stacks_and_validator(self) -> None:
         text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
@@ -313,6 +521,14 @@ class NpuSkillDocTest(unittest.TestCase):
             self.assertIn(needle, text)
         for banned in ("tensorrt_llm", "tokenspeed", "trtllm-serve"):
             self.assertNotIn(banned, text)
+
+    def test_skill_md_references_resolve(self) -> None:
+        text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("example-plan.yaml", text)
+        self.assertIn("--print-commands", text)
+        self.assertIn("--help-dir", text)
+        for name in re.findall(r"`((?:references|configs|scripts)/[A-Za-z0-9_./-]+)`", text):
+            self.assertTrue((SKILL_ROOT / name).exists(), name)
 
 
 if __name__ == "__main__":
