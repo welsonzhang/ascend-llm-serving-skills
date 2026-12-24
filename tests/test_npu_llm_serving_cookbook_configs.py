@@ -258,5 +258,21 @@ class NpuCookbookConfigsTest(unittest.TestCase):
         self.assertIn("sglang_ascend", proc.stdout)
 
 
+class NpuSkillDocTest(unittest.TestCase):
+    def test_skill_md_covers_three_stacks_and_validator(self) -> None:
+        text = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for needle in (
+            "mindie",
+            "vllm_ascend",
+            "sglang_ascend",
+            "validate_cookbook_configs.py",
+            "npu_count",
+            "cookbook-npu",
+        ):
+            self.assertIn(needle, text)
+        for banned in ("tensorrt_llm", "tokenspeed", "trtllm-serve"):
+            self.assertNotIn(banned, text)
+
+
 if __name__ == "__main__":
     unittest.main()
