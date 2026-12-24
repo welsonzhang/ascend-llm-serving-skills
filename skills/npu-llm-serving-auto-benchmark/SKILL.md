@@ -43,6 +43,12 @@ distribution, output length, and sampling. Record CANN, driver, image, framework
 version, visible NPU ids, launch command, and benchmark command. Keep failed
 candidates. Report SLA-passing throughput, not the fastest failing candidate.
 
+If the caller supplies a framework subset, omitted stacks are recorded as
+**user-excluded**, not unsupported. Operators disable a stack (for example
+after OOM) with per-framework `enabled: false` and
+`support_status: user_excluded`. The validator also accepts the legacy alias
+`not_verified_at_recorded_head` for disabled sections.
+
 ## Workflow
 
 ### 1. Preflight
@@ -73,7 +79,9 @@ row per candidate/scenario using `references/result-schema.md` field names
 ### 5. Select Winner
 
 Only after requested frameworks have been searched. Caller-supplied framework
-lists must not silently gain extra stacks.
+lists must not silently gain extra stacks. Omitted stacks stay **user-excluded**,
+not unsupported. A disabled section uses `enabled: false` with
+`support_status: user_excluded`.
 
 ## References
 

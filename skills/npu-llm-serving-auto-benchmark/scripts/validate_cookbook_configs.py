@@ -22,6 +22,12 @@ import yaml
 
 FRAMEWORKS = ("mindie", "vllm_ascend", "sglang_ascend")
 ALLOWED_SOURCE_KINDS = {"npu_llm_serving_cookbook"}
+# Canonical status for operator-disabled stacks. The second value is accepted
+# only as an upstream/legacy alias so copied configs still validate.
+DISABLED_SUPPORT_STATUSES = {
+    "user_excluded",
+    "not_verified_at_recorded_head",
+}
 
 SEQUENCE_LIMIT_KEY = {
     "mindie": "max_seq_len",
@@ -262,10 +268,10 @@ def _validate_framework(
     if not isinstance(server, dict):
         return [f"missing frameworks.{framework}"]
     if not server.get("enabled", False):
-        if server.get("support_status") != "not_verified_at_recorded_head":
+        if server.get("support_status") not in DISABLED_SUPPORT_STATUSES:
             return [
                 f"{framework}: disabled sections must set "
-                "support_status to not_verified_at_recorded_head"
+                "support_status to user_excluded"
             ]
         return []
 

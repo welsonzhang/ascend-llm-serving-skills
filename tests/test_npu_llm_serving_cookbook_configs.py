@@ -192,6 +192,46 @@ class NpuValidatorUnitTest(unittest.TestCase):
         errors = self.mod.validate_config(path)
         self.assertTrue(any("npu_count" in e for e in errors))
 
+    def _disable_framework(self, cfg: dict, framework: str, **fields) -> dict:
+        section = {"enabled": False}
+        section.update(fields)
+        cfg["frameworks"][framework] = section
+        return cfg
+
+    def test_disabled_framework_user_excluded_validates(self) -> None:
+        cfg = self._disable_framework(
+            minimal_config(),
+            "sglang_ascend",
+            support_status="user_excluded",
+        )
+        path = self.write_tmp(cfg)
+        self.assertEqual(self.mod.validate_config(path), [])
+
+    def test_disabled_framework_legacy_status_still_accepted(self) -> None:
+        cfg = self._disable_framework(
+            minimal_config(),
+            "mindie",
+            support_status="not_verified_at_recorded_head",
+        )
+        path = self.write_tmp(cfg)
+        self.assertEqual(self.mod.validate_config(path), [])
+
+    def test_disabled_framework_without_status_fails(self) -> None:
+        cfg = self._disable_framework(minimal_config(), "vllm_ascend")
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("user_excluded" in e for e in errors))
+
+    def test_disabled_framework_wrong_status_fails(self) -> None:
+        cfg = self._disable_framework(
+            minimal_config(),
+            "vllm_ascend",
+            support_status="unsupported",
+        )
+        path = self.write_tmp(cfg)
+        errors = self.mod.validate_config(path)
+        self.assertTrue(any("user_excluded" in e for e in errors))
+
 
 class NpuCookbookConfigsTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -268,6 +308,7 @@ class NpuSkillDocTest(unittest.TestCase):
             "validate_cookbook_configs.py",
             "npu_count",
             "cookbook-npu",
+            "user_excluded",
         ):
             self.assertIn(needle, text)
         for banned in ("tensorrt_llm", "tokenspeed", "trtllm-serve"):
