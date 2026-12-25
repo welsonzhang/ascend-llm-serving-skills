@@ -120,9 +120,12 @@ Run smoke first, then cookbook chat, against
 `configs/cookbook-npu/qwen3.5-9b.yaml`. Smoke uses `--backend vllm` with
 random 512/64 and `--ignore-eos`. Cookbook chat uses `--backend openai-chat`,
 `--endpoint /v1/chat/completions`, and random 1000/1000. Both phases keep
-`--num-prompts 160` and `--max-concurrency 16`. Summarization (8000/1000) is a
+`--num-prompts 160`, `--max-concurrency 16`, and `--temperature 0`. Bench
+wall-clock limits are 15 min (smoke) and 45 min (cookbook); a timeout records
+`status=timeout` and the sweep continues. Summarization (8000/1000) is a
 follow-up: pass `--scenario summarization` on `--phase cookbook`. Chat is the
-default scenario.
+default scenario. Summarization writes JSONL under
+`$OUTPUT_ROOT/cookbook-summarization/` so resume does not collide with chat.
 
 On Kunlun, set:
 
@@ -134,7 +137,7 @@ export NO_PROXY=127.0.0.1,localhost
 `--model-path /root/work/models/Qwen3.5-9B` rewrites the HF id in each
 `vllm serve` command. `--served-name` defaults to `qwen3.5-9b`. Resume is on
 when cookbook `search.resume` is true: candidates already recorded with
-`status=ok` in `$OUTPUT_ROOT/$PHASE/results.jsonl` are skipped. Pass
+`status=ok` in that phase's `results.jsonl` are skipped. Pass
 `--no-resume` to force a full sweep. `--dry-run` prints stop/start/ready/bench
 commands and does not start processes or write JSONL.
 
@@ -229,14 +232,18 @@ Every candidate sequence limit must cover `max(input_len + output_len)`.
 Default Tier 2, `baseline_first_bounded_product`, max 8 candidates per
 framework. Single-card baselines use TP/parallel size 1. Run
 `--print-candidates` to capture the exact launch commands for the runbook.
-For MindIE, apply the printed `config_overrides` to `config_file` and start
-`mindie_llm_server`; do not pass those keys as CLI flags.
+For vLLM-Ascend, run `scripts/run_vllm_search.sh` (smoke, then cookbook); see
+**L3 search loop**. MindIE and SGLang Ascend stay on the printed candidate
+commands. For MindIE, apply the printed `config_overrides` to `config_file` and
+start `mindie_llm_server`; do not pass those keys as CLI flags.
 
 ### 4. Run and Record
 
-Operator launches each candidate, warms up, benchmarks, and writes one JSONL
-row per candidate/scenario using `references/result-schema.md` field names
-(`npu_model`, `npu_count`, `cann_version`). Benchmark every stack with the same
+For vLLM-Ascend, `scripts/run_vllm_search.sh` launches, benches, and records
+JSONL. For MindIE and SGLang Ascend, the operator launches each candidate,
+warms up, benchmarks, and writes one JSONL row per candidate/scenario using
+`references/result-schema.md` field names (`npu_model`, `npu_count`,
+`cann_version`). Benchmark every stack with the same
 `vllm bench serve --backend openai-chat` client, `--base-url` server root,
 `--endpoint /v1/chat/completions`, and `--temperature 0`. Keep failed rows.
 

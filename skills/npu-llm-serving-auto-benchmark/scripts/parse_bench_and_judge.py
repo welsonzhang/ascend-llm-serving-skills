@@ -194,6 +194,15 @@ def _build_row(
 ) -> dict:
     schema_status = STATUS_MAP[args.status]
     phase = args.phase
+    scenario = args.scenario or phase
+    if args.input_len is not None:
+        input_len = args.input_len
+    else:
+        input_len = 512 if phase == "smoke" else 1000
+    if args.output_len is not None:
+        output_len = args.output_len
+    else:
+        output_len = 64 if phase == "smoke" else 1000
     return {
         "framework": "vllm_ascend",
         "candidate_id": args.candidate_id,
@@ -204,11 +213,11 @@ def _build_row(
         "failure_reason": args.failure_reason or "",
         "workload": {
             "kind": "random",
-            "scenario": phase,
+            "scenario": scenario,
             "max_concurrency": 16,
             "num_prompts": args.num_prompts,
-            "input_len": 512 if phase == "smoke" else 1000,
-            "output_len": 64 if phase == "smoke" else 1000,
+            "input_len": input_len,
+            "output_len": output_len,
             "endpoint": "/v1/completions" if phase == "smoke" else "/v1/chat/completions",
         },
         "sla": {**sla, "passed": passed},
@@ -224,6 +233,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--results-jsonl", required=True)
     parser.add_argument("--candidate-id")
     parser.add_argument("--phase", choices=("smoke", "cookbook"))
+    parser.add_argument("--scenario")
+    parser.add_argument("--input-len", type=int)
+    parser.add_argument("--output-len", type=int)
     parser.add_argument("--sla-json")
     parser.add_argument("--num-prompts", type=int)
     parser.add_argument(

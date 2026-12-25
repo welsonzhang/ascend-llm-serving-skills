@@ -11,8 +11,11 @@
 #   --phase PHASE         smoke | cookbook. Default: smoke.
 #   --output-root DIR     Artifact root. Default:
 #                         ./auto_benchmark_results/cookbook-npu/qwen3.5-9b
-#                         Writes under $OUTPUT_ROOT/$PHASE/:
-#                         results.jsonl, serve-<id>.log, bench-<id>.log, vllm.pid
+#                         Writes under $OUTPUT_ROOT/$PHASE/ (cookbook chat)
+#                         or $OUTPUT_ROOT/cookbook-summarization/ for
+#                         --scenario summarization, so resume keys do not
+#                         collide with chat: results.jsonl, serve-<id>.log,
+#                         bench-<id>.log, vllm.pid
 #   --model-path PATH     Replace the HF model token in each serve command
 #                         (first non-flag arg after `vllm serve`).
 #                         Default: that token as printed by the validator.
@@ -24,7 +27,8 @@
 #   --dry-run             Print stop/start/ready/bench/judge commands; do not
 #                         start processes or write JSONL.
 #   --scenario NAME       cookbook phase only: chat | summarization.
-#                         Default: chat (1000/1000). summarization uses 8000/1000.
+#                         Default: chat (1000/1000). summarization uses 8000/1000
+#                         and writes to $OUTPUT_ROOT/cookbook-summarization/.
 #   --served-name NAME    OpenAI served model name. Default: qwen3.5-9b
 #                         (also passed as --served-model-name on serve).
 #   -h, --help            Show this help.
@@ -160,7 +164,11 @@ if [[ "$SERVE_PORT" == "$SERVE_HOST" || -z "$SERVE_PORT" ]]; then
 fi
 [[ -n "$SERVE_HOST" ]] || SERVE_HOST="127.0.0.1"
 
-OUT="${OUTPUT_ROOT%/}/${PHASE}"
+if [[ "$PHASE" == "cookbook" && "$SCENARIO" == "summarization" ]]; then
+  OUT="${OUTPUT_ROOT%/}/cookbook-summarization"
+else
+  OUT="${OUTPUT_ROOT%/}/${PHASE}"
+fi
 PID_FILE="${OUT}/vllm.pid"
 RESULTS_JSONL="${OUT}/results.jsonl"
 
@@ -214,15 +222,24 @@ fi
 if [[ "$PHASE" == "smoke" ]]; then
   BENCH_INPUT_LEN=512
   BENCH_OUTPUT_LEN=64
+  WORKLOAD_SCENARIO="smoke"
+  BENCH_TIMEOUT_S=900
 else
+  BENCH_TIMEOUT_S=2700
   if [[ "$SCENARIO" == "summarization" ]]; then
     BENCH_INPUT_LEN="${SUMM_LENS%% *}"
     BENCH_OUTPUT_LEN="${SUMM_LENS##* }"
+    WORKLOAD_SCENARIO="summarization"
   else
     BENCH_INPUT_LEN="${CHAT_LENS%% *}"
     BENCH_OUTPUT_LEN="${CHAT_LENS##* }"
+    WORKLOAD_SCENARIO="chat"
   fi
 fi
+
+# SIGTERM wait, then SIGKILL, then a second bounded wait. Abort if still up.
+STOP_TERM_WAIT_S=30
+STOP_KILL_WAIT_S=45
 
 candidate_already_ok() {
   local candidate_id="$1"
@@ -285,24 +302,70 @@ stop_server() {
       kill "$pid" 2>/dev/null || true
     fi
     local waited=0
-    local sent_kill9=0
-    while models_ready; do
+    while models_ready && (( waited < STOP_TERM_WAIT_S )); do
       sleep 1
       waited=$((waited + 1))
-      if (( waited >= 30 && sent_kill9 == 0 )); then
-        kill -9 "$pid" 2>/dev/null || true
-        sent_kill9=1
-      fi
     done
+    if models_ready; then
+      kill -9 "$pid" 2>/dev/null || true
+      waited=0
+      while models_ready && (( waited < STOP_KILL_WAIT_S )); do
+        sleep 1
+        waited=$((waited + 1))
+      done
+    fi
+    if models_ready; then
+      echo "error: server still responding at ${BASE_URL}/v1/models after SIGKILL (pid ${pid}); aborting" >&2
+      return 1
+    fi
   fi
   rm -f "$PID_FILE"
 }
 
+# Run "$@" with a wall-clock limit. Exit 124 on timeout (GNU timeout convention).
+# Prefer timeout, then gtimeout; otherwise a portable background watchdog.
+run_with_timeout() {
+  local secs="$1"
+  shift
+  local bin=""
+  if command -v timeout >/dev/null 2>&1; then
+    bin=timeout
+  elif command -v gtimeout >/dev/null 2>&1; then
+    bin=gtimeout
+  fi
+  if [[ -n "$bin" ]]; then
+    "$bin" "$secs" "$@"
+    return $?
+  fi
+  "$@" &
+  local cmd_pid=$!
+  local waited=0
+  while kill -0 "$cmd_pid" 2>/dev/null; do
+    if (( waited >= secs )); then
+      kill "$cmd_pid" 2>/dev/null || true
+      local kwait=0
+      while kill -0 "$cmd_pid" 2>/dev/null && (( kwait < 30 )); do
+        sleep 1
+        kwait=$((kwait + 1))
+      done
+      if kill -0 "$cmd_pid" 2>/dev/null; then
+        kill -9 "$cmd_pid" 2>/dev/null || true
+      fi
+      wait "$cmd_pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  wait "$cmd_pid"
+  return $?
+}
+
 build_bench_cmd() {
   if [[ "$PHASE" == "smoke" ]]; then
-    printf '%s\n' "vllm bench serve --backend vllm --base-url ${BASE_URL} --model ${SERVED_NAME} --tokenizer ${MODEL_PATH} --dataset-name random --random-input-len 512 --random-output-len 64 --ignore-eos --num-prompts ${NUM_PROMPTS} --max-concurrency 16"
+    printf '%s\n' "vllm bench serve --backend vllm --base-url ${BASE_URL} --model ${SERVED_NAME} --tokenizer ${MODEL_PATH} --dataset-name random --random-input-len 512 --random-output-len 64 --ignore-eos --temperature 0 --num-prompts ${NUM_PROMPTS} --max-concurrency 16"
   else
-    printf '%s\n' "vllm bench serve --backend openai-chat --base-url ${BASE_URL} --model ${SERVED_NAME} --tokenizer ${MODEL_PATH} --endpoint /v1/chat/completions --dataset-name random --random-input-len ${BENCH_INPUT_LEN} --random-output-len ${BENCH_OUTPUT_LEN} --num-prompts ${NUM_PROMPTS} --max-concurrency 16"
+    printf '%s\n' "vllm bench serve --backend openai-chat --base-url ${BASE_URL} --model ${SERVED_NAME} --tokenizer ${MODEL_PATH} --endpoint /v1/chat/completions --dataset-name random --random-input-len ${BENCH_INPUT_LEN} --random-output-len ${BENCH_OUTPUT_LEN} --temperature 0 --num-prompts ${NUM_PROMPTS} --max-concurrency 16"
   fi
 }
 
@@ -318,6 +381,9 @@ run_judge() {
     --results-jsonl "$RESULTS_JSONL"
     --candidate-id "$candidate_id"
     --phase "$PHASE"
+    --scenario "$WORKLOAD_SCENARIO"
+    --input-len "$BENCH_INPUT_LEN"
+    --output-len "$BENCH_OUTPUT_LEN"
     --sla-json "$SLA_JSON"
     --num-prompts "$NUM_PROMPTS"
     --status "$status"
@@ -377,11 +443,11 @@ for serve_line in "${CANDIDATES[@]}"; do
   echo "bench: ${bench_cmd}"
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] stop previous server if ${PID_FILE} exists; wait until ${BASE_URL}/v1/models is down"
+    echo "[dry-run] stop previous server if ${PID_FILE} exists; wait until ${BASE_URL}/v1/models is down (SIGTERM ${STOP_TERM_WAIT_S}s, SIGKILL, then ${STOP_KILL_WAIT_S}s; abort if still up)"
     echo "[dry-run] start: nohup env PYTHONPATH=${PYTHONPATH} NO_PROXY=${NO_PROXY} ${serve_cmd} > ${serve_log} 2>&1 & echo \$! > ${PID_FILE}"
     echo "[dry-run] ready: poll curl -sf --max-time 5 --noproxy '*' ${BASE_URL}/v1/models (up to 600s, every 5s)"
-    echo "[dry-run] bench: ${bench_cmd} | tee ${bench_log}"
-    echo "[dry-run] judge: ${PYTHON} ${JUDGE} --bench-log ${bench_log} --results-jsonl ${RESULTS_JSONL} --candidate-id ${candidate_id} --phase ${PHASE} --status ok|bench_failed|boot_failed"
+    echo "[dry-run] bench: timeout ${BENCH_TIMEOUT_S}s ${bench_cmd} | tee ${bench_log}"
+    echo "[dry-run] judge: ${PYTHON} ${JUDGE} --bench-log ${bench_log} --results-jsonl ${RESULTS_JSONL} --candidate-id ${candidate_id} --phase ${PHASE} --scenario ${WORKLOAD_SCENARIO} --input-len ${BENCH_INPUT_LEN} --output-len ${BENCH_OUTPUT_LEN} --status ok|bench_failed|boot_failed|timeout"
     continue
   fi
 
@@ -410,14 +476,17 @@ for serve_line in "${CANDIDATES[@]}"; do
     continue
   fi
 
-  # 9–10. Bench, then judge ok or bench_failed.
+  # 9–10. Bench with wall-clock timeout, then judge ok, timeout, or bench_failed.
   set +e
   # shellcheck disable=SC2086
-  ${bench_cmd} 2>&1 | tee "$bench_log"
+  run_with_timeout "$BENCH_TIMEOUT_S" ${bench_cmd} 2>&1 | tee "$bench_log"
   bench_rc=${PIPESTATUS[0]}
   set -e
   if [[ "$bench_rc" -eq 0 ]]; then
     run_judge "$candidate_id" "ok" "$bench_log" "$serve_cmd" "$bench_cmd"
+  elif [[ "$bench_rc" -eq 124 ]]; then
+    echo "timeout ${candidate_id} (bench wall-clock ${BENCH_TIMEOUT_S}s)"
+    run_judge "$candidate_id" "timeout" "$bench_log" "$serve_cmd" "$bench_cmd" "vllm bench serve timed out after ${BENCH_TIMEOUT_S}s"
   else
     echo "bench_failed ${candidate_id} (exit ${bench_rc})"
     run_judge "$candidate_id" "bench_failed" "$bench_log" "$serve_cmd" "$bench_cmd" "vllm bench serve exited ${bench_rc}"

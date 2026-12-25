@@ -85,6 +85,44 @@ class ParseBenchTests(unittest.TestCase):
             self.assertEqual(len(lines), 2)
             self.assertEqual(json.loads(lines[0])["candidate_id"], "x")
 
+    def test_cli_records_summarization_lengths_and_timeout(self):
+        m = _load()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "results.jsonl"
+            rc = m.main(
+                [
+                    "--results-jsonl",
+                    str(path),
+                    "--candidate-id",
+                    "vllm-seqs64-bat4096",
+                    "--phase",
+                    "cookbook",
+                    "--scenario",
+                    "summarization",
+                    "--input-len",
+                    "8000",
+                    "--output-len",
+                    "1000",
+                    "--sla-json",
+                    json.dumps(SLA),
+                    "--num-prompts",
+                    "160",
+                    "--status",
+                    "timeout",
+                    "--failure-reason",
+                    "vllm bench serve timed out after 2700s",
+                    "--benchmark-command",
+                    "vllm bench serve --temperature 0 --random-input-len 8000",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            row = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(row["status"], "timeout")
+            self.assertEqual(row["workload"]["scenario"], "summarization")
+            self.assertEqual(row["workload"]["input_len"], 8000)
+            self.assertEqual(row["workload"]["output_len"], 1000)
+            self.assertIn("--temperature 0", row["benchmark_command"])
+
 
 if __name__ == "__main__":
     unittest.main()
