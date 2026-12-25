@@ -1,0 +1,100 @@
+schema_version: 1
+source:
+  kind: npu_llm_serving_cookbook
+  source_recipe_file: qwen3.5-9b.yaml
+  translation: Ascend 910B single-card vLLM-Ascend search for Qwen3.5-9B (Kunlun).
+model:
+  name: Qwen/Qwen3.5-9B
+  tokenizer: Qwen/Qwen3.5-9B
+  precision: bfloat16
+  quantization: model default
+hardware:
+  npu_model: ascend910b
+  npu_count: 1
+  multi_node: false
+dataset:
+  kind: random
+  num_prompts: 160
+  scenario_names:
+  - chat
+  - summarization
+  input_len:
+  - 1000
+  - 8000
+  output_len:
+  - 1000
+  - 1000
+benchmark:
+  endpoint: /v1/chat/completions
+  backend: openai-chat
+  tokenizer: Qwen/Qwen3.5-9B
+  max_concurrency:
+  - 16
+  extra_request_body:
+    temperature: 0.0
+  qps:
+    lower: 0.25
+    upper: 4.0
+    tolerance: 0.1
+  sla:
+    max_p50_ttft_ms: 1500
+    max_p50_tpot_ms: 40
+    min_success_rate: 0.99
+  output_dir: ./auto_benchmark_results/cookbook-npu/qwen3.5-9b
+search:
+  tier: 2
+  max_candidates_per_framework: 8
+  candidate_generation: baseline_first_bounded_product
+  resume: true
+frameworks:
+  mindie:
+    enabled: false
+    support_status: user_excluded
+    server_command: mindie_llm_server
+    config_file: /usr/local/Ascend/mindie/latest/mindie-service/conf/config.json
+    base_server_flags:
+      model_name: Qwen/Qwen3.5-9B
+      model_weight_path: Qwen/Qwen3.5-9B
+      world_size: 1
+      npu_device_ids: [[0]]
+      max_seq_len: 12288
+      max_input_token_len: 8192
+      truncation: false
+      max_iter_times: 1024
+      max_prefill_tokens: 8192
+      max_prefill_batch_size: 8
+      max_batch_size: 8
+      trust_remote_code: false
+    search_space: {}
+  vllm_ascend:
+    enabled: true
+    server_command: vllm serve
+    base_server_flags:
+      tensor_parallel_size: 1
+      max_model_len: 12288
+      dtype: bfloat16
+      max_num_seqs: 64
+      max_num_batched_tokens: 4096
+      enable_prefix_caching: true
+    search_space:
+      max_num_seqs:
+      - 32
+      - 64
+      - 128
+      max_num_batched_tokens:
+      - 4096
+      - 8192
+  sglang_ascend:
+    enabled: false
+    support_status: user_excluded
+    server_command: python -m sglang.launch_server
+    base_server_flags:
+      model_path: Qwen/Qwen3.5-9B
+      device: npu
+      attention_backend: ascend
+      tp_size: 1
+      context_length: 12288
+      mem_fraction_static: 0.8
+      dtype: bfloat16
+      max_running_requests: 32
+    search_space: {}
