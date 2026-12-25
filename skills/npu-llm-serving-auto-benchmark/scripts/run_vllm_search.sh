@@ -271,7 +271,7 @@ parse_candidate_id() {
 }
 
 models_ready() {
-  curl -sf --noproxy '*' "${BASE_URL}/v1/models" >/dev/null 2>&1
+  curl -sf --max-time 5 --noproxy '*' "${BASE_URL}/v1/models" >/dev/null 2>&1
 }
 
 stop_server() {
@@ -285,18 +285,14 @@ stop_server() {
       kill "$pid" 2>/dev/null || true
     fi
     local waited=0
+    local sent_kill9=0
     while models_ready; do
       sleep 1
       waited=$((waited + 1))
-      if (( waited >= 30 )); then
+      if (( waited >= 30 && sent_kill9 == 0 )); then
         kill -9 "$pid" 2>/dev/null || true
-        break
+        sent_kill9=1
       fi
-    done
-    waited=0
-    while models_ready && (( waited < 5 )); do
-      sleep 1
-      waited=$((waited + 1))
     done
   fi
   rm -f "$PID_FILE"
@@ -383,7 +379,7 @@ for serve_line in "${CANDIDATES[@]}"; do
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] stop previous server if ${PID_FILE} exists; wait until ${BASE_URL}/v1/models is down"
     echo "[dry-run] start: nohup env PYTHONPATH=${PYTHONPATH} NO_PROXY=${NO_PROXY} ${serve_cmd} > ${serve_log} 2>&1 & echo \$! > ${PID_FILE}"
-    echo "[dry-run] ready: poll curl -sf --noproxy '*' ${BASE_URL}/v1/models (up to 600s, every 5s)"
+    echo "[dry-run] ready: poll curl -sf --max-time 5 --noproxy '*' ${BASE_URL}/v1/models (up to 600s, every 5s)"
     echo "[dry-run] bench: ${bench_cmd} | tee ${bench_log}"
     echo "[dry-run] judge: ${PYTHON} ${JUDGE} --bench-log ${bench_log} --results-jsonl ${RESULTS_JSONL} --candidate-id ${candidate_id} --phase ${PHASE} --status ok|bench_failed|boot_failed"
     continue
