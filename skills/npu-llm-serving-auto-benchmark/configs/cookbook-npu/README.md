@@ -2,6 +2,8 @@
 
 Single-card Ascend cookbooks for MindIE, vLLM-Ascend, and SGLang Ascend.
 
+- `qwen3.5-9b.yaml` — Qwen3.5-9B vLLM-Ascend parameter search (MindIE/SGLang `user_excluded`).
+
 Validate:
 
 ```bash

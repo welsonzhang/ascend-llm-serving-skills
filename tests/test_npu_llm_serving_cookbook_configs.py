@@ -578,6 +578,7 @@ class NpuCookbookConfigsTest(unittest.TestCase):
                 "qwen2.5-7b-instruct.yaml",
                 "llama-3.1-8b-instruct.yaml",
                 "qwen2.5-14b-instruct.yaml",
+                "qwen3.5-9b.yaml",
             },
         )
 
@@ -588,6 +589,8 @@ class NpuCookbookConfigsTest(unittest.TestCase):
 
     def test_every_config_has_three_enabled_frameworks(self) -> None:
         for path in self.config_paths():
+            if path.name == "qwen3.5-9b.yaml":
+                continue
             with self.subTest(path=path.name):
                 config = self.load_config(path)
                 self.assertEqual(
@@ -611,6 +614,35 @@ class NpuCookbookConfigsTest(unittest.TestCase):
                         )
                     else:
                         self.assertIn(config["model"]["name"], cmd)
+
+    def test_qwen35_9b_vllm_only_search_cookbook(self) -> None:
+        path = CONFIG_ROOT / "qwen3.5-9b.yaml"
+        config = self.load_config(path)
+        self.assertEqual(config["model"]["name"], "Qwen/Qwen3.5-9B")
+        self.assertEqual(
+            set(config["frameworks"]),
+            {"mindie", "vllm_ascend", "sglang_ascend"},
+        )
+        for name in ("mindie", "sglang_ascend"):
+            section = config["frameworks"][name]
+            self.assertFalse(section["enabled"], name)
+            self.assertEqual(section["support_status"], "user_excluded")
+        vllm = config["frameworks"]["vllm_ascend"]
+        self.assertTrue(vllm["enabled"])
+        cmd = self.mod.render_command("vllm_ascend", config, vllm["base_server_flags"])
+        self.assertIn("Qwen/Qwen3.5-9B", cmd)
+        self.assertIn("--max-num-seqs 64", cmd)
+        self.assertIn("--max-num-batched-tokens 4096", cmd)
+        limit = int(config["search"]["max_candidates_per_framework"])
+        candidates = self.mod._candidate_dicts(
+            vllm["base_server_flags"],
+            vllm["search_space"],
+            limit,
+            command_for=lambda flags: self.mod.render_command(
+                "vllm_ascend", config, flags
+            ),
+        )
+        self.assertEqual(len(candidates), 6)
 
     def test_cookbook_fairness_contract(self) -> None:
         for path in self.config_paths():
