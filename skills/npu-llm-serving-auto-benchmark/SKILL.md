@@ -37,13 +37,12 @@ python skills/npu-llm-serving-auto-benchmark/scripts/validate_cookbook_configs.p
 
 ## Skill Scope
 
-Playbook + config/validator toolchain — not a turn-key orchestrator. The
-operator launches servers, drives workloads, and writes normalized JSONL rows.
-
-v1 ships `scripts/validate_cookbook_configs.py` only. Result schema is
-documented in `references/result-schema.md`; normalize/compare scripts are
-deferred to v1.1+. `references/example-plan.yaml` is a one-off plan skeleton
-and is intentionally not cookbook-valid.
+Playbook + config/validator toolchain. For vLLM-Ascend, `scripts/run_vllm_search.sh`
+runs the L3 search loop (smoke, then cookbook chat). MindIE and SGLang Ascend
+remain operator-launched. Result schema is documented in
+`references/result-schema.md`; normalize/compare scripts are deferred to v1.1+.
+`references/example-plan.yaml` is a one-off plan skeleton and is intentionally
+not cookbook-valid.
 
 ## Required Inputs
 
@@ -114,6 +113,64 @@ directory, a missing snapshot for an enabled framework, or a flag absent from
 the snapshot fails validation. For MindIE, the snapshot check verifies the
 server help exists; MindIE config keys are validated against the
 `config.json` contract rather than CLI flags.
+
+## L3 search loop (vLLM-Ascend)
+
+Run smoke first, then cookbook chat, against
+`configs/cookbook-npu/qwen3.5-9b.yaml`. Smoke uses `--backend vllm` with
+random 512/64 and `--ignore-eos`. Cookbook chat uses `--backend openai-chat`,
+`--endpoint /v1/chat/completions`, and random 1000/1000. Both phases keep
+`--num-prompts 160` and `--max-concurrency 16`. Summarization (8000/1000) is a
+follow-up: pass `--scenario summarization` on `--phase cookbook`. Chat is the
+default scenario.
+
+On Kunlun, set:
+
+```bash
+export PYTHONPATH=/vllm-workspace/vllm:$PYTHONPATH
+export NO_PROXY=127.0.0.1,localhost
+```
+
+`--model-path /root/work/models/Qwen3.5-9B` rewrites the HF id in each
+`vllm serve` command. `--served-name` defaults to `qwen3.5-9b`. Resume is on
+when cookbook `search.resume` is true: candidates already recorded with
+`status=ok` in `$OUTPUT_ROOT/$PHASE/results.jsonl` are skipped. Pass
+`--no-resume` to force a full sweep. `--dry-run` prints stop/start/ready/bench
+commands and does not start processes or write JSONL.
+
+Dry-run (no NPU):
+
+```bash
+skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh \
+  --cookbook skills/npu-llm-serving-auto-benchmark/configs/cookbook-npu/qwen3.5-9b.yaml \
+  --phase smoke --dry-run --model-path /root/work/models/Qwen3.5-9B
+
+skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh \
+  --cookbook skills/npu-llm-serving-auto-benchmark/configs/cookbook-npu/qwen3.5-9b.yaml \
+  --phase cookbook --dry-run --model-path /root/work/models/Qwen3.5-9B
+```
+
+Live Kunlun invoke (smoke, then cookbook chat):
+
+```bash
+skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh \
+  --cookbook skills/npu-llm-serving-auto-benchmark/configs/cookbook-npu/qwen3.5-9b.yaml \
+  --phase smoke \
+  --model-path /root/work/models/Qwen3.5-9B \
+  --output-root /root/work/bench-logs/search-smoke
+
+skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh \
+  --cookbook skills/npu-llm-serving-auto-benchmark/configs/cookbook-npu/qwen3.5-9b.yaml \
+  --phase cookbook \
+  --model-path /root/work/models/Qwen3.5-9B \
+  --output-root /root/work/bench-logs/search-cookbook
+```
+
+The loop appends one JSONL row per candidate. Field names follow
+`references/result-schema.md`. After the sweep it prints SLA passers and the
+highest `output_token_throughput` among them. Boot or bench failure records a
+failed row and continues. Do not claim cookbook SLA L3 if every smoke row
+fails SLA.
 
 ## Fairness Rules
 

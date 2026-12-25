@@ -46,8 +46,44 @@ Then run the offline self-check (validator + unittest suite):
 python -m unittest discover -s tests
 ```
 
-v1 does not launch Ascend servers. Offline validation is L0 only; a framework
-counts as verified after an L2 smoke run on a named Ascend host (server boots,
-`/v1/models` responds, one chat request succeeds). Operators still run full
-benchmarks manually. MindIE 3.x candidates print `config.json` overrides to apply
-to `config_file` before starting `mindie_llm_server`.
+## Search loop
+
+`skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh` drives the
+vLLM-Ascend candidate sweep for `qwen3.5-9b.yaml`: smoke (512/64), then
+cookbook chat (`openai-chat`, 1000/1000, c=16, 160 prompts). Summarization
+(8000/1000) is a later `--scenario summarization` follow-up.
+
+Dry-run (no NPU):
+
+```bash
+skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh \
+  --cookbook skills/npu-llm-serving-auto-benchmark/configs/cookbook-npu/qwen3.5-9b.yaml \
+  --phase smoke --dry-run --model-path /root/work/models/Qwen3.5-9B
+
+skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh \
+  --cookbook skills/npu-llm-serving-auto-benchmark/configs/cookbook-npu/qwen3.5-9b.yaml \
+  --phase cookbook --dry-run --model-path /root/work/models/Qwen3.5-9B
+```
+
+On Kunlun, export `PYTHONPATH=/vllm-workspace/vllm:$PYTHONPATH` and
+`NO_PROXY=127.0.0.1,localhost`, then run smoke followed by cookbook chat:
+
+```bash
+skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh \
+  --cookbook skills/npu-llm-serving-auto-benchmark/configs/cookbook-npu/qwen3.5-9b.yaml \
+  --phase smoke \
+  --model-path /root/work/models/Qwen3.5-9B \
+  --output-root /root/work/bench-logs/search-smoke
+
+skills/npu-llm-serving-auto-benchmark/scripts/run_vllm_search.sh \
+  --cookbook skills/npu-llm-serving-auto-benchmark/configs/cookbook-npu/qwen3.5-9b.yaml \
+  --phase cookbook \
+  --model-path /root/work/models/Qwen3.5-9B \
+  --output-root /root/work/bench-logs/search-cookbook
+```
+
+Offline validation is L0 only; a framework counts as verified after an L2 smoke
+run on a named Ascend host (server boots, `/v1/models` responds, one chat
+request succeeds). MindIE 3.x candidates print `config.json` overrides to apply
+to `config_file` before starting `mindie_llm_server`. MindIE and SGLang Ascend
+benchmarks stay operator-driven.
